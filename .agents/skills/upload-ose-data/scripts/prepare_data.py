@@ -18,20 +18,22 @@ MAX_FILE_SIZE = 100 * 1024 * 1024
 DATA_FOLDERS = ("future", "op")
 
 
-def git(repo: Path, *arguments: str) -> bytes:
-    """指定したリポジトリで読み取り専用の Git コマンドを実行する。
+def git(repo: Path, *arguments: str, stdin: bytes | None = None) -> bytes:
+    """指定したリポジトリで Git コマンドを実行し、失敗時は処理を止める。
 
     引数:
         repo (Path): リポジトリの作業ディレクトリ。
         arguments (str): Git に渡す各引数。
+        stdin (bytes | None): 標準入力で渡すパス一覧など。省略時は親の入力を使う。
     返り値:
         bytes: コマンドの標準出力。
     """
     result = subprocess.run(
-        ["git", "-C", str(repo), *arguments], capture_output=True, check=False
+        ["git", "-C", str(repo), *arguments], input=stdin, capture_output=True, check=False
     )
     if result.returncode:
-        raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip())
+        message = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(message or f"Git コマンドが失敗しました。{' '.join(arguments)}")
     return result.stdout
 
 
@@ -192,12 +194,29 @@ def prepare_file(repo: Path, work: Path, relative: str) -> dict:
     return {"source": source, "destination": candidate, "restored": restored}
 
 
-def verify_files(repo: Path, records: list[dict]) -> None:
+def same_metadata(repo: Path, entry: dict) -> bool:
+    """ファイルのサイズと更新日時を直前の検証記録と比較する。
+
+    引数:
+        repo (Path): リポジトリのルート。
+        entry (dict): 原本または登録候補の検証記録。
+    返り値:
+        bool: ファイルが存在し、両方の属性が一致すれば真。
+    """
+    try:
+        status = (repo / entry["path"]).stat()
+    except FileNotFoundError:
+        return False
+    return (status.st_size, status.st_mtime_ns) == (entry["size"], entry["mtime_ns"])
+
+
+def verify_files(repo: Path, records: list[dict], changed: set[str] | None = None) -> None:
     """記録と現在のファイル集合・内容・更新日時を照合する。
 
     引数:
         repo (Path): リポジトリのルート。
         records (list[dict]): 準備処理が保存した原本と登録候補の記録。
+        changed (set[str] | None): 内容も再照合する原本と登録候補のパス。省略時は全件。
     返り値:
         None: 一致しない場合は例外で停止する。
     """
@@ -221,7 +240,10 @@ def verify_files(repo: Path, records: list[dict]) -> None:
         removed = sorted(set(expected) - set(actual))
         raise RuntimeError(f"準備後にファイル集合が変化しました。追加: {added} / 消失: {removed}")
     for relative in actual:
-        if fingerprint(repo, relative) != expected[relative]:
+        if changed is not None and relative not in changed:
+            if not same_metadata(repo, expected[relative]):
+                raise RuntimeError(f"処理中にファイルが変更されました: {relative}")
+        elif fingerprint(repo, relative) != expected[relative]:
             raise RuntimeError(f"準備後にファイルが変更されました: {relative}")
 
 
